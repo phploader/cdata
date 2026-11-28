@@ -910,6 +910,52 @@ class CDataTest extends TestCase
 		$this->assertSame(['A3', 'A1', 'A2'], $this->ids($D, 'ARTICLE'));
 	}
 
+	public function testOrderByNumberNullsLast(): void {
+		$db = $this->db();
+		$data = ['ARTICLE' => ['D' => [
+			'negative' => ['Price' => '-1', 'Name' => 'Zebra'],
+			'zero' => ['Price' => '0', 'Name' => 'Apfel'],
+			'positive' => ['Price' => '5', 'Name' => 'Birne'],
+			'missingB' => ['Name' => 'Zitrone'],
+			'missingA' => ['Name' => 'Ananas'],
+		]]];
+		$db->set_object($data);
+		$orders = [
+			'ASC NULLS LAST' => ['negative', 'zero', 'positive', 'missingA', 'missingB'],
+			'DESC NULLS LAST' => ['positive', 'zero', 'negative', 'missingA', 'missingB'],
+			'ASC' => ['missingA', 'missingB', 'negative', 'zero', 'positive'],
+			'DESC' => ['positive', 'zero', 'negative', 'missingA', 'missingB'],
+		];
+		foreach ($orders as $direction => $expected) {
+			$filter = ['ARTICLE' => ['O' => [0 => ['Price' => $direction], 1 => ['Name' => 'ASC']]]];
+			$this->assertSame($expected, $this->ids($this->get($db, $filter), 'ARTICLE'), $direction);
+			$this->assertSame($expected, $this->ids($this->get($db, $filter), 'ARTICLE'), $direction . ' aus Cache');
+		}
+		$loaded = $this->get($db, ['ARTICLE' => []]);
+		$this->assertSame('0', (string)$loaded['ARTICLE']['D']['zero']['Price']);
+		$this->assertArrayNotHasKey('Price', $loaded['ARTICLE']['D']['missingA']);
+	}
+
+	public function testOrderChildAndChildFieldNullsLast(): void {
+		$db = $this->db();
+		$data = ['PLATFORM' => ['D' => [
+			'zero' => ['ARTICLE' => ['D' => ['a' => ['Price' => '0']]]],
+			'negative' => ['ARTICLE' => ['D' => ['a' => ['Price' => '-1']]]],
+			'missing' => ['ARTICLE' => ['D' => ['a' => ['Name' => 'No price']]]],
+			'children' => ['ARTICLE' => ['D' => [
+				'zero' => ['Price' => '0'], 'negative' => ['Price' => '-1'], 'missing' => ['Name' => 'No price'],
+			]]],
+		]]];
+		$db->set_object($data);
+		$filter = ['PLATFORM' => [
+			'O' => [0 => ['ARTICLE' => ['D' => ['a' => ['Price' => 'ASC NULLS LAST']]]]],
+			'ARTICLE' => ['O' => [0 => ['Price' => 'DESC NULLS LAST']]],
+		]];
+		$loaded = $this->get($db, $filter);
+		$this->assertSame(['negative', 'zero', 'children', 'missing'], $this->ids($loaded, 'PLATFORM'));
+		$this->assertSame(['zero', 'negative', 'missing'], $this->ids($loaded['PLATFORM']['D']['children'], 'ARTICLE'));
+	}
+
 	public function testOrderById(): void {
 		$db = $this->db();
 		$this->seedArticles($db);

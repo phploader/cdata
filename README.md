@@ -114,4 +114,7 @@ Beispiel:
 $f['WHAREGOUSE]['O'][0]['Stock'] = 'DESC';
 $CData->get_object($d,$f);
 ```
+Mit `ASC NULLS LAST` oder `DESC NULLS LAST` stehen fehlende Werte zuletzt;
+`0` bleibt ein gesetzter Zahlenwert. Diese Option benoetigt SQLite ab 3.30.0.
+Ohne den Zusatz bleibt die bisherige SQLite-Sortierung erhalten.
 Sortieren Speziall Befehle: ID, UTIMESTAMP, ITIMESTAMP

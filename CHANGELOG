@@ -1,3 +1,5 @@
+#2.18
+~ Optionale Sortierrichtungen ASC NULLS LAST und DESC NULLS LAST fuer fehlende Werte dokumentiert und getestet; 0 bleibt ein Zahlenwert.
 #2.17
 ! Active=true und Active=false speichern boolesche Werte, ohne den Datensatz versehentlich zu loeschen; Active=-2 bleibt ein Loeschmarker.
 ! Einfaches LIKE behandelt % und _ wie dokumentiert als Platzhalter; die anderen LIKE-Varianten maskieren diese weiterhin.
