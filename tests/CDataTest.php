@@ -214,6 +214,67 @@ class CDataTest extends TestCase
 
 	// ------------------------------------------------------------------ Konstruktor / Datenbank
 
+	public function testDatabaseVersionPersistsAndIsIndependentPerDatabase(): void {
+		$a = $this->db();
+		$fileA = $this->file;
+		$b = $this->db();
+		$this->assertSame(0, $a->get_database_version());
+		$this->assertSame(0, $b->get_database_version());
+		$a->set_database_version(2);
+		$this->assertSame(2, $a->get_database_version());
+		$this->assertSame(2, $this->rawValue('PRAGMA user_version', $fileA));
+		$this->assertSame(0, $b->get_database_version());
+		$this->assertSame(2, $this->db($fileA)->get_database_version());
+		$b->set_database_version(-2147483648);
+		$this->assertSame(-2147483648, $b->get_database_version());
+		$b->set_database_version(2147483647);
+		$this->assertSame(2147483647, $b->get_database_version());
+		$b->set_database_version(0);
+		$this->assertSame(0, $b->get_database_version());
+	}
+
+	public function testDatabaseVersionRejectsOutOfRangeValues(): void {
+		if (PHP_INT_SIZE < 8) { $this->skip('Grenztests benoetigen 64-Bit-Integer'); }
+		$db = $this->db();
+		$db->set_database_version(2);
+		foreach ([-2147483649, 2147483648] as $version) {
+			$failed = false;
+			try {
+				$db->set_database_version($version);
+			} catch (OutOfRangeException $e) {
+				$failed = true;
+			}
+			$this->assertTrue($failed, 'Wert ausserhalb des SQLite-Bereichs muss abgelehnt werden');
+			$this->assertSame(2, $db->get_database_version());
+		}
+	}
+
+	public function testDatabaseVersionReadsExistingValueAndSQLiteBackup(): void {
+		$db = $this->db();
+		$file = $this->file;
+		$source = $this->raw($file);
+		$this->assertTrue($source->exec('PRAGMA user_version = 17'));
+		$this->assertSame(17, $db->get_database_version());
+		$this->assertSame(17, $this->db($file)->get_database_version());
+		$backup = new SQLite3($this->root . DIRECTORY_SEPARATOR . 'backup.db');
+		$this->assertTrue($source->backup($backup));
+		$this->assertSame(17, $backup->querySingle('PRAGMA user_version'));
+		$backup->close();
+		$source->close();
+	}
+
+	public function testDatabaseVersionReportsWriteFailure(): void {
+		$db = $this->db(null, ['PRAGMA' => 'PRAGMA query_only = ON']);
+		$failed = false;
+		try {
+			$db->set_database_version(2);
+		} catch (RuntimeException $e) {
+			$failed = true;
+		}
+		$this->assertTrue($failed, 'Schreibfehler muss gemeldet werden');
+		$this->assertSame(0, $db->get_database_version());
+	}
+
 	public function testConstructorCreatesDatabaseAndDirectories(): void {
 		$this->db();
 		$this->assertTrue(is_file($this->file));
@@ -344,6 +405,99 @@ class CDataTest extends TestCase
 	}
 
 	// ------------------------------------------------------------------ set_object: Insert / Update
+
+	public function testSetObjectClearsStateAfterCacheErrorAcrossInstances(): void {
+		$a = $this->db();
+		$fileA = $this->file;
+		$b = $this->db();
+		$fileB = $this->file;
+
+		$patternA = ['PATTERN' => [
+			'LOG' => ['Message' => ['Type' => 'text']],
+			'ARTICLE' => ['Name' => ['Type' => 'text']],
+		]];
+		$patternB = ['PATTERN' => [
+			'USER' => ['Name' => ['Type' => 'text']],
+			'ARTICLE' => ['Name' => ['Type' => 'text']],
+		]];
+		$a->set_Pattern($patternA);
+		$b->set_Pattern($patternB);
+		$this->set($b, ['ARTICLE' => ['D' => [
+			'keep' => ['Name' => 'keep'],
+			'attribute' => ['Name' => 'keep attribute'],
+		]]]);
+
+		$r = $this->raw($fileA);
+		$this->assertTrue($r->exec('DROP TABLE wp_data_att'));
+		$r->close();
+		$failed = false;
+		try {
+			$this->set($a, [
+				'LOG' => ['D' => ['test' => ['Message' => 'probe']]],
+				'ARTICLE' => ['D' => ['keep' => null, 'attribute' => ['Name' => null]]],
+			]);
+		} catch (Error $e) {
+			$failed = true;
+		}
+		$this->assertTrue($failed, 'Cachefehler muss den ersten Aufruf abbrechen');
+
+		$this->set($b, ['USER' => ['D' => ['user' => ['Name' => 'User']]]]);
+		$this->assertSame(0, (int)$this->rawValue("SELECT count(*) FROM wp_data WHERE type_id = 'LOG'", $fileB));
+		$this->assertSame(0, (int)$this->rawValue("SELECT count(*) FROM wp_data_att WHERE type_id = 'LOG'", $fileB));
+		$this->assertSame(1, (int)$this->rawValue("SELECT count(*) FROM wp_data WHERE type_id = 'USER' AND id = 'user'", $fileB));
+		$this->assertSame(1, (int)$this->rawValue("SELECT count(*) FROM wp_data WHERE type_id = 'ARTICLE' AND id = 'keep'", $fileB));
+		$this->assertSame('keep attribute', $this->rawValue("SELECT value FROM wp_data_att WHERE type_id = 'ARTICLE' AND id = 'attribute' AND attribute_id = 'Name'", $fileB));
+	}
+
+	public function testSetObjectRestoresStateAfterNestedError(): void {
+		$a = $this->db();
+		$fileA = $this->file;
+		$b = $this->db();
+		$fileB = $this->file;
+		$existing = ['ARTICLE' => ['D' => [
+			'keep' => ['Name' => 'keep'],
+			'attribute' => ['Name' => 'keep attribute'],
+		]]];
+		$this->set($a, $existing);
+		$this->set($b, $existing);
+
+		$failed = false;
+		try {
+			$this->set($a, [
+				'ARTICLE' => ['D' => ['keep' => null, 'attribute' => ['Name' => null]]],
+				'PLATFORM' => ['D' => ['failed' => [
+					'Title' => 'pending',
+					'LANGUAGE' => ['D' => ['DE' => ['Title' => new stdClass()]]],
+				]]],
+			]);
+		} catch (TypeError $e) {
+			$failed = true;
+		}
+		$this->assertTrue($failed, 'Verschachtelter Aufruf muss abbrechen');
+		$a->get_Pattern($pattern);
+		$this->assertSame($this->pattern(), $pattern['PATTERN']);
+
+		$this->set($a, ['ARTICLE' => ['D' => ['new-a' => ['Name' => 'A']]]]);
+		$this->set($b, ['ARTICLE' => ['D' => ['new-b' => ['Name' => 'B']]]]);
+		foreach ([$fileA, $fileB] as $file) {
+			$this->assertSame(1, (int)$this->rawValue("SELECT count(*) FROM wp_data WHERE type_id = 'ARTICLE' AND id = 'keep'", $file));
+			$this->assertSame('keep attribute', $this->rawValue("SELECT value FROM wp_data_att WHERE type_id = 'ARTICLE' AND id = 'attribute' AND attribute_id = 'Name'", $file));
+			$this->assertSame(0, (int)$this->rawValue("SELECT count(*) FROM wp_data WHERE type_id = 'PLATFORM' AND id = 'failed'", $file));
+		}
+		$this->assertSame(1, (int)$this->rawValue("SELECT count(*) FROM wp_data WHERE type_id = 'ARTICLE' AND id = 'new-a'", $fileA));
+		$this->assertSame(1, (int)$this->rawValue("SELECT count(*) FROM wp_data WHERE type_id = 'ARTICLE' AND id = 'new-b'", $fileB));
+	}
+
+	public function testSetObjectPreservesPatternWithoutChildDefinitions(): void {
+		$db = $this->db();
+		$this->set($db, ['ARTICLE' => ['D' => ['A1' => [
+			'Name' => 'Apfel',
+			'UNKNOWN' => ['D' => ['x' => []]],
+		]]]]);
+		$db->get_Pattern($pattern);
+		$this->assertSame($this->pattern(), $pattern['PATTERN']);
+		$this->assertSame('Apfel', $this->rawValue("SELECT value FROM wp_data_att WHERE type_id = 'ARTICLE' AND id = 'A1' AND attribute_id = 'Name'"));
+	}
 
 	public function testInsertAndReadSingleRecord(): void {
 		$db = $this->db();
@@ -1154,15 +1308,375 @@ class CDataTest extends TestCase
 
 	// ------------------------------------------------------------------ Backup
 
+	public function testRestoreLocksOtherProcessAndReleasesAfterSuccess(): void {
+		$source = $this->db();
+		$sourcePath = $this->file;
+		$this->seedArticles($source);
+		$childCode = <<<'PHP'
+$db = new SQLite3($argv[1], SQLITE3_OPEN_READWRITE);
+$db->enableExceptions(true);
+$db->busyTimeout(0);
+try {
+	$db->querySingle('SELECT count(*) FROM wp_data');
+	echo 'readable';
+} catch (Throwable $e) {
+	echo 'read blocked:' . $e->getMessage();
+}
+try {
+	$db->exec('UPDATE wp_data SET id=id WHERE 0');
+	echo ';writeable';
+} catch (Throwable $e) {
+	echo ';write blocked:' . $e->getMessage();
+}
+$db->close();
+PHP;
+		foreach (['WAL', 'DELETE'] as $journalMode) {
+			$target = $this->db(null, ['PRAGMA' => 'PRAGMA busy_timeout=5000; PRAGMA journal_mode=' . $journalMode]);
+			$targetPath = $this->file;
+			$this->seedPlatforms($target);
+			$this->get($target, ['PLATFORM' => []]);
+			$sql = (new ReflectionProperty(CData::class, 'SQL'))->getValue($target);
+			$cache = (new ReflectionProperty(CData::class, 'CCache'))->getValue($target);
+			$cacheSql = (new ReflectionProperty(\phploader\CCache::class, 'SQL'))->getValue($cache);
+			$childResult = null;
+			$cacheChildResult = null;
+			$probe = function () use ($targetPath, $childCode): string {
+				$process = proc_open([PHP_BINARY, '-r', $childCode, $targetPath],
+					[1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+				if (!is_resource($process)) throw new RuntimeException('Testprozess konnte nicht gestartet werden.');
+				$output = stream_get_contents($pipes[1]);
+				$error = stream_get_contents($pipes[2]);
+				fclose($pipes[1]);
+				fclose($pipes[2]);
+				if (proc_close($process) !== 0) throw new RuntimeException('Testprozess fehlgeschlagen: ' . $error);
+				return $output;
+			};
+			$sql->createFunction('restore_lock_probe', function () use (&$childResult, $probe): int {
+				$childResult = $probe();
+				return 1;
+			}, 0);
+			$cacheSql->createFunction('restore_lock_probe', function () use (&$cacheChildResult, $probe): int {
+				$cacheChildResult = $probe();
+				return 1;
+			}, 0);
+			$this->assertTrue($sql->exec('CREATE TRIGGER check_restore_lock AFTER INSERT ON wp_data BEGIN SELECT restore_lock_probe(); END'));
+			$this->assertTrue($cacheSql->exec('CREATE TRIGGER check_restore_lock AFTER DELETE ON wp_cache BEGIN SELECT restore_lock_probe(); END'));
+			$target->restore($sourcePath);
+			$this->assertTrue(is_string($childResult) && str_contains($childResult, 'read blocked:') && str_contains($childResult, 'write blocked:')
+				&& substr_count($childResult, 'database is locked') === 2,
+				'Ein anderer Prozess darf waehrend Restore nicht lesen oder schreiben (' . $journalMode . '): ' . (string)$childResult);
+			$this->assertTrue(is_string($cacheChildResult) && str_contains($cacheChildResult, 'read blocked:') && str_contains($cacheChildResult, 'write blocked:')
+				&& substr_count($cacheChildResult, 'database is locked') === 2,
+				'Ein anderer Prozess darf waehrend Cachebereinigung nicht lesen oder schreiben (' . $journalMode . '): ' . (string)$cacheChildResult);
+			$this->assertSame('normal', $sql->querySingle('PRAGMA main.locking_mode'));
+			$this->assertSame(3, (int)$this->rawValue('SELECT count(*) FROM wp_data', $targetPath));
+		}
+	}
+
+	public function testRestorePreservesExistingExclusiveLockingMode(): void {
+		$source = $this->db();
+		$sourcePath = $this->file;
+		$this->seedArticles($source);
+		$target = $this->db();
+		$this->seedPlatforms($target);
+		$sql = (new ReflectionProperty(CData::class, 'SQL'))->getValue($target);
+		$this->assertSame('exclusive', $sql->querySingle('PRAGMA main.locking_mode=EXCLUSIVE'));
+		$target->restore($sourcePath);
+		$this->assertSame('exclusive', $sql->querySingle('PRAGMA main.locking_mode'));
+		$this->assertSame(3, (int)$sql->querySingle('SELECT count(*) FROM wp_data'));
+		$this->assertTrue($sql->exec("CREATE TRIGGER reject_restore BEFORE INSERT ON wp_data BEGIN SELECT RAISE(FAIL, 'restore test failure'); END"));
+		try {
+			$target->restore($sourcePath);
+			$this->fail('Ein Schreibfehler muss gemeldet werden');
+		} catch (RuntimeException $e) {
+			$this->assertTrue(str_contains($e->getMessage(), 'restore test failure'));
+		}
+		$this->assertSame('exclusive', $sql->querySingle('PRAGMA main.locking_mode'));
+	}
+
+	public function testRestoreTemporarilySetsAndLimitsBusyTimeout(): void {
+		$source = $this->db();
+		$sourcePath = $this->file;
+		$this->seedArticles($source);
+		$target = $this->db();
+		$sql = (new ReflectionProperty(CData::class, 'SQL'))->getValue($target);
+		$this->assertTrue($sql->busyTimeout(321));
+		$observed = null;
+		$sql->createFunction('restore_timeout_probe', function () use ($sql, &$observed): int {
+			$observed = $sql->querySingle('PRAGMA busy_timeout');
+			return 1;
+		}, 0);
+		$this->assertTrue($sql->exec('CREATE TRIGGER check_restore_timeout AFTER INSERT ON wp_data BEGIN SELECT restore_timeout_probe(); END'));
+		foreach ([[null, 321], [0, 0], [1000, 1000], [60000, 60000], [60001, 60000], [PHP_INT_MAX, 60000]] as [$requested, $expected]) {
+			$observed = null;
+			$target->restore($sourcePath, $requested);
+			$this->assertSame($expected, $observed);
+			$this->assertSame(321, $sql->querySingle('PRAGMA busy_timeout'));
+		}
+		try {
+			$target->restore($sourcePath, -1);
+			$this->fail('Ein negativer Timeout darf nicht akzeptiert werden');
+		} catch (InvalidArgumentException $e) {
+			$this->assertTrue(str_contains($e->getMessage(), 'busy_timeout'));
+		}
+		$this->assertSame(321, $sql->querySingle('PRAGMA busy_timeout'));
+	}
+
+	public function testRestoreWaitsForBusyWriterWithCustomTimeout(): void {
+		$source = $this->db();
+		$sourcePath = $this->file;
+		$this->seedArticles($source);
+		$target = $this->db();
+		$targetPath = $this->file;
+		$sql = (new ReflectionProperty(CData::class, 'SQL'))->getValue($target);
+		$this->assertTrue($sql->busyTimeout(0));
+		$code = <<<'PHP'
+$db = new SQLite3($argv[1], SQLITE3_OPEN_READWRITE);
+$db->enableExceptions(true);
+$db->exec('BEGIN IMMEDIATE');
+echo "ready\n";
+flush();
+usleep(700000);
+$db->exec('COMMIT');
+$db->close();
+PHP;
+		$process = proc_open([PHP_BINARY, '-r', $code, $targetPath], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+		if (!is_resource($process)) throw new RuntimeException('Testprozess konnte nicht gestartet werden.');
+		try {
+			$this->assertSame("ready\n", fgets($pipes[1]));
+			$started = microtime(true);
+			$target->restore($sourcePath, 3000);
+			$this->assertTrue(microtime(true) - $started >= 0.3, 'Restore muss auf den belegten Schreibzugriff warten');
+			$this->assertSame(0, $sql->querySingle('PRAGMA busy_timeout'));
+			$this->assertSame(3, (int)$this->rawValue('SELECT count(*) FROM wp_data', $targetPath));
+		} finally {
+			$output = stream_get_contents($pipes[1]);
+			$error = stream_get_contents($pipes[2]);
+			fclose($pipes[1]);
+			fclose($pipes[2]);
+			$exitCode = proc_close($process);
+		}
+		$this->assertSame(0, $exitCode, $output . $error);
+	}
+
+	public function testRestoreReportsExclusiveLockConflictWithoutChangingData(): void {
+		$source = $this->db();
+		$sourcePath = $this->file;
+		$this->seedPlatforms($source);
+		$target = $this->db();
+		$targetPath = $this->file;
+		$this->seedArticles($target);
+		$target->set_database_version(8);
+		$sql = (new ReflectionProperty(CData::class, 'SQL'))->getValue($target);
+		$sql->busyTimeout(100);
+		$other = $this->raw($targetPath);
+		$other->querySingle('SELECT count(*) FROM wp_data');
+		try {
+			try {
+				$target->restore($sourcePath, 200);
+				$this->fail('Eine vorhandene Verbindung muss die exklusive Sperre verhindern');
+			} catch (RuntimeException $e) {
+				$this->assertTrue(str_contains($e->getMessage(), 'Exklusive Datenbanksperre konnte nicht erworben werden'));
+			}
+			$this->assertSame(8, $target->get_database_version());
+			$this->assertSame(3, (int)$other->querySingle("SELECT count(*) FROM wp_data WHERE type_id='ARTICLE'"));
+			$this->assertSame('normal', $sql->querySingle('PRAGMA main.locking_mode'));
+			$this->assertSame(100, $sql->querySingle('PRAGMA busy_timeout'));
+		} finally {
+			$other->close();
+		}
+		$target->restore($sourcePath);
+		$this->assertSame(2, (int)$this->rawValue("SELECT count(*) FROM wp_data WHERE type_id='PLATFORM'", $targetPath));
+	}
+
+	public function testRestoreDoesNotRollBackAnExistingTransaction(): void {
+		$source = $this->db();
+		$sourcePath = $this->file;
+		$this->seedArticles($source);
+		$target = $this->db();
+		$targetPath = $this->file;
+		$sql = (new ReflectionProperty(CData::class, 'SQL'))->getValue($target);
+		$this->assertTrue($sql->exec("CREATE TABLE transaction_probe (value INTEGER); BEGIN; INSERT INTO transaction_probe VALUES (1)"));
+		try {
+			$target->restore($sourcePath);
+			$this->fail('Restore darf keine bestehende Transaktion uebernehmen');
+		} catch (RuntimeException $e) {
+			$this->assertTrue(str_contains($e->getMessage(), 'transaction'));
+		}
+		$this->assertSame(1, (int)$sql->querySingle('SELECT count(*) FROM transaction_probe'));
+		$this->assertTrue($sql->exec('ROLLBACK'));
+		$this->assertSame(0, (int)$this->rawValue('SELECT count(*) FROM transaction_probe', $targetPath));
+	}
+
+	public function testRestoreReplacesRecordsRebuildsCachesAndKeepsOtherTables(): void {
+		$source = $this->db();
+		$sourcePath = $this->file;
+		$this->seedPlatforms($source);
+		$source->set_database_version(3);
+		$sourceSql = $this->raw($sourcePath);
+		$this->assertTrue($sourceSql->exec("INSERT INTO wp_data_cache (id, type_id, parent_path_hash, path_hash, data) VALUES ('orphan', 'ARTICLE', '', 'orphan', '{\"Name\":\"stale\"}')"));
+		$sourceSql->close();
+		$target = $this->db();
+		$targetPath = $this->file;
+		$this->seedArticles($target);
+		$target->set_database_version(8);
+		$this->assertSame(3, count($this->ids($this->get($target, ['ARTICLE' => []]), 'ARTICLE')));
+		$raw = $this->raw($targetPath);
+		$this->assertTrue($raw->exec("CREATE TABLE unrelated (value TEXT); INSERT INTO unrelated VALUES ('keep')"));
+		$raw->close();
+
+		$target->restore($sourcePath);
+
+		$this->assertSame(3, $target->get_database_version());
+		$this->assertSame('keep', $this->rawValue('SELECT value FROM unrelated', $targetPath));
+		$this->assertSame(0, (int)$this->rawValue("SELECT count(*) FROM wp_data_cache WHERE id='orphan'", $targetPath));
+		$this->assertSame([], $this->ids($this->get($target, ['ARTICLE' => []]), 'ARTICLE'));
+		$restored = $this->get($target, ['PLATFORM' => ['ARTICLE' => [], 'LANGUAGE' => ['ATTRIBUTE' => []]]]);
+		$this->assertSame('Plattform 1', $restored['PLATFORM']['D']['P1']['Title']);
+		$this->assertSame('Z', $restored['PLATFORM']['D']['P1']['ARTICLE']['D']['x1']['Name']);
+		$this->assertSame('Attribut X', $restored['PLATFORM']['D']['P1']['LANGUAGE']['D']['DE']['ATTRIBUTE']['D']['X']['Title']);
+	}
+
+	public function testRestoreRollsBackOnDataWriteFailure(): void {
+		$source = $this->db();
+		$sourcePath = $this->file;
+		$this->seedPlatforms($source);
+		$source->set_database_version(3);
+		$target = $this->db();
+		$targetPath = $this->file;
+		$this->seedArticles($target);
+		$target->set_database_version(8);
+		$sql = (new ReflectionProperty(CData::class, 'SQL'))->getValue($target);
+		$this->assertTrue($sql->busyTimeout(321));
+		$raw = $this->raw($targetPath);
+		$this->assertTrue($raw->exec("CREATE TRIGGER reject_restore BEFORE INSERT ON wp_data BEGIN SELECT RAISE(FAIL, 'restore test failure'); END"));
+		$raw->close();
+		try {
+			$target->restore($sourcePath, 1500);
+			$this->fail('Ein Schreibfehler muss gemeldet werden');
+		} catch (RuntimeException $e) {
+			$this->assertTrue(str_contains($e->getMessage(), 'restore test failure'));
+		}
+		$this->assertSame(8, $target->get_database_version());
+		$this->assertSame(321, $sql->querySingle('PRAGMA busy_timeout'));
+		$this->assertSame(3, (int)$this->rawValue("SELECT count(*) FROM wp_data WHERE type_id='ARTICLE'", $targetPath));
+		$this->assertSame(3, count($this->ids($this->get($target, ['ARTICLE' => []]), 'ARTICLE')));
+		$raw = $this->raw($targetPath);
+		$this->assertTrue($raw->exec('DROP TRIGGER reject_restore'));
+		$raw->close();
+		$target->restore($sourcePath);
+		$this->assertSame(3, $target->get_database_version());
+	}
+
+	public function testRestoreRollsBackWhenRebuildingInternalCacheFails(): void {
+		$source = $this->db();
+		$sourcePath = $this->file;
+		$this->seedPlatforms($source);
+		$target = $this->db();
+		$targetPath = $this->file;
+		$this->seedArticles($target);
+		$target->set_database_version(8);
+		$raw = $this->raw($targetPath);
+		$this->assertTrue($raw->exec("CREATE TRIGGER reject_cache BEFORE INSERT ON wp_data_cache BEGIN SELECT RAISE(FAIL, 'cache rebuild failure'); END"));
+		$raw->close();
+		try {
+			$target->restore($sourcePath);
+			$this->fail('Ein Fehler beim Cacheaufbau muss gemeldet werden');
+		} catch (RuntimeException $e) {
+			$this->assertTrue(str_contains($e->getMessage(), 'cache rebuild failure'));
+		}
+		$this->assertSame(8, $target->get_database_version());
+		$this->assertSame(3, (int)$this->rawValue("SELECT count(*) FROM wp_data WHERE type_id='ARTICLE'", $targetPath));
+		$this->assertSame(3, (int)$this->rawValue("SELECT count(*) FROM wp_data_cache WHERE type_id='ARTICLE'", $targetPath));
+	}
+
+	public function testRestoreReportsCacheFailureAfterDataCommit(): void {
+		$source = $this->db();
+		$sourcePath = $this->file;
+		$this->seedPlatforms($source);
+		$target = $this->db();
+		$targetPath = $this->file;
+		$this->seedArticles($target);
+		$this->get($target, ['ARTICLE' => []]);
+		$sql = (new ReflectionProperty(CData::class, 'SQL'))->getValue($target);
+		$this->assertTrue($sql->busyTimeout(321));
+		$cache = $this->raw($targetPath . '.cache');
+		$this->assertTrue($cache->exec("CREATE TRIGGER reject_flush BEFORE DELETE ON wp_cache BEGIN SELECT RAISE(FAIL, 'cache test failure'); END"));
+		$cache->close();
+		try {
+			$target->restore($sourcePath, 1500);
+			$this->fail('Ein Cachefehler darf nicht als Erfolg gemeldet werden');
+		} catch (RuntimeException $e) {
+			$this->assertTrue(str_contains($e->getMessage(), 'Datenbank wurde wiederhergestellt'));
+			$this->assertTrue(str_contains($e->getMessage(), 'cache test failure'));
+		}
+		$this->assertSame(321, $sql->querySingle('PRAGMA busy_timeout'));
+		$this->assertSame(0, (int)$this->rawValue("SELECT count(*) FROM wp_data WHERE type_id='ARTICLE' AND parent_path_hash=''", $targetPath));
+		$this->assertSame(2, (int)$this->rawValue("SELECT count(*) FROM wp_data WHERE type_id='PLATFORM'", $targetPath));
+	}
+
+	public function testRestoreRejectsInvalidSourceAndLeavesTargetIntact(): void {
+		$source = $this->db();
+		$sourcePath = $this->file;
+		$raw = $this->raw($sourcePath);
+		$this->assertTrue($raw->exec("CREATE TABLE integrity_probe (value INTEGER CHECK (value > 0)); PRAGMA ignore_check_constraints = ON; INSERT INTO integrity_probe VALUES (-1)"));
+		$raw->close();
+		$target = $this->db();
+		$targetPath = $this->file;
+		$this->seedArticles($target);
+		try {
+			$target->restore($sourcePath);
+			$this->fail('Ein Integritaetsfehler muss gemeldet werden');
+		} catch (RuntimeException $e) {
+			$this->assertTrue(str_contains($e->getMessage(), 'Integritaetspruefung'));
+		}
+		$this->assertSame(3, (int)$this->rawValue('SELECT count(*) FROM wp_data', $targetPath));
+	}
+
+	public function testRestoreAcceptsExtractedBackupDatabase(): void {
+		if (!class_exists('ZipArchive')) { $this->skip('Extension zip nicht verfügbar'); }
+		$source = $this->db();
+		$this->seedArticles($source);
+		$source->set_database_version(4);
+		$archivePath = $source->backup($this->root . DIRECTORY_SEPARATOR . 'snapshot.zip', true);
+		$zip = new ZipArchive();
+		$this->assertTrue($zip->open($archivePath) === true);
+		$entry = $zip->getNameIndex(0);
+		$this->assertTrue($zip->extractTo($this->root, $entry));
+		$zip->close();
+		$target = $this->db();
+		$this->seedPlatforms($target);
+		$target->restore($this->root . DIRECTORY_SEPARATOR . $entry);
+		$this->assertSame(4, $target->get_database_version());
+		$this->assertSame(3, count($this->ids($this->get($target, ['ARTICLE' => []]), 'ARTICLE')));
+		$this->assertSame([], $this->ids($this->get($target, ['PLATFORM' => []]), 'PLATFORM'));
+	}
+
+	public function testRestoreRejectsInvalidAndOwnDatabase(): void {
+		$target = $this->db();
+		$targetPath = $this->file;
+		$this->seedArticles($target);
+		foreach ([$targetPath, $this->root . DIRECTORY_SEPARATOR . 'missing.db'] as $source) {
+			try {
+				$target->restore($source);
+				$this->fail('Die Datenbank darf nicht als Sicherung akzeptiert werden');
+			} catch (RuntimeException $e) {
+				$this->assertTrue(str_contains($e->getMessage(), 'Ungueltige SQLite-Sicherung'));
+			}
+		}
+		$this->assertSame(3, (int)$this->rawValue('SELECT count(*) FROM wp_data', $targetPath));
+	}
+
 	public function testBackupCreatesZipArchive(): void {
 		if (!class_exists('ZipArchive')) { $this->skip('Extension zip nicht verfügbar'); }
 		$dest = $this->root . DIRECTORY_SEPARATOR . 'backup' . DIRECTORY_SEPARATOR;
 		$db = $this->db(null, ['BACKUP' => ['DestinationPath' => $dest]]);
 		$this->seedArticles($db);
-		$db->backup();
+		$backupPath = $db->backup();
 
 		$zips = glob($dest . '*.zip');
 		$this->assertSame(1, count($zips));
+		$this->assertSame(realpath($zips[0]), $backupPath);
 		$this->assertSame([], glob($dest . '*.db'), 'unkomprimierte Kopie wird entfernt');
 
 		$zip = new ZipArchive();
@@ -1188,6 +1702,66 @@ class CDataTest extends TestCase
 		$zip->close();
 	}
 
+	public function testBackupAcceptsCustomArchivePath(): void {
+		if (!class_exists('ZipArchive')) { $this->skip('Extension zip nicht verfügbar'); }
+		$db = $this->db();
+		$this->seedArticles($db);
+		$target = $this->root . DIRECTORY_SEPARATOR . 'custom' . DIRECTORY_SEPARATOR . 'mein backup.zip';
+		$result = $db->backup($target);
+		$this->assertSame(realpath($target), $result);
+		$this->assertFalse(is_file($target . '.db'));
+		$zip = new ZipArchive();
+		$this->assertTrue($zip->open($result) === true);
+		$this->assertSame(1, $zip->numFiles);
+		$this->assertTrue(str_ends_with($zip->getNameIndex(0), '_test.db'));
+		$zip->close();
+	}
+
+	public function testBackupCustomArchivePathDoesNotOverwriteExistingFile(): void {
+		if (!class_exists('ZipArchive')) { $this->skip('Extension zip nicht verfügbar'); }
+		$db = $this->db();
+		$target = $this->root . DIRECTORY_SEPARATOR . 'existing.zip';
+		file_put_contents($target, 'existing');
+		$failed = false;
+		try {
+			$db->backup($target);
+		} catch (RuntimeException $e) {
+			$failed = true;
+		}
+		$this->assertTrue($failed, 'Vorhandenes Archiv muss geschuetzt bleiben');
+		$this->assertSame('existing', file_get_contents($target));
+		$this->assertFalse(is_file($target . '.db'));
+	}
+
+	public function testBackupOptionalIntegrityCheckAcceptsValidDatabase(): void {
+		if (!class_exists('ZipArchive')) { $this->skip('Extension zip nicht verfügbar'); }
+		$db = $this->db();
+		$this->seedArticles($db);
+		$target = $this->root . DIRECTORY_SEPARATOR . 'checked.zip';
+		$this->assertSame(realpath($this->root) . DIRECTORY_SEPARATOR . 'checked.zip', $db->backup($target, true));
+		$this->assertTrue(is_file($target));
+	}
+
+	public function testBackupOptionalIntegrityCheckRejectsInvalidDatabase(): void {
+		if (!class_exists('ZipArchive')) { $this->skip('Extension zip nicht verfügbar'); }
+		$db = $this->db();
+		$raw = $this->raw();
+		$this->assertTrue($raw->exec('CREATE TABLE integrity_probe (value INTEGER CHECK (value > 0))'));
+		$this->assertTrue($raw->exec('PRAGMA ignore_check_constraints = ON'));
+		$this->assertTrue($raw->exec('INSERT INTO integrity_probe VALUES (-1)'));
+		$raw->close();
+		$target = $this->root . DIRECTORY_SEPARATOR . 'invalid.zip';
+		$failed = false;
+		try {
+			$db->backup($target, true);
+		} catch (RuntimeException $e) {
+			$failed = str_contains($e->getMessage(), 'Integritaetspruefung');
+		}
+		$this->assertTrue($failed, 'Integritaetsfehler muss eine Exception ausloesen');
+		$this->assertFalse(file_exists($target));
+		$this->assertFalse(file_exists($target . '.db'));
+	}
+
 	public function testBackupContainsData(): void {
 		if (!class_exists('ZipArchive')) { $this->skip('Extension zip nicht verfügbar'); }
 		$dest = $this->root . DIRECTORY_SEPARATOR . 'backup' . DIRECTORY_SEPARATOR;
@@ -1201,6 +1775,55 @@ class CDataTest extends TestCase
 		$zip->close();
 		$extracted = glob($dest . 'x' . DIRECTORY_SEPARATOR . '*.db')[0];
 		$this->assertSame(3, (int)$this->rawValue('SELECT count(*) FROM wp_data', $extracted));
+	}
+
+	public function testBackupReportsArchiveCollisionAndCleansSnapshot(): void {
+		if (!class_exists('ZipArchive')) { $this->skip('Extension zip nicht verfügbar'); }
+		$dest = $this->root . DIRECTORY_SEPARATOR . 'backup' . DIRECTORY_SEPARATOR;
+		mkdir($dest);
+		$db = $this->db(null, ['BACKUP' => ['DestinationPath' => $dest]]);
+		$now = time();
+		for ($i = 0; $i <= 5; $i++) file_put_contents($dest . date('YmdHis', $now + $i) . '_test.db.zip', 'existing');
+		$failed = false;
+		try {
+			$db->backup();
+		} catch (RuntimeException $e) {
+			$failed = str_contains($e->getMessage(), 'Backup-Archiv konnte nicht angelegt werden');
+		}
+		$this->assertTrue($failed, 'Archivkollision muss eine Exception ausloesen');
+		$this->assertSame([], glob($dest . '*.db'), 'Datenbankkopie muss entfernt werden');
+		foreach (glob($dest . '*.zip') as $archive) $this->assertSame('existing', file_get_contents($archive));
+	}
+
+	public function testBackupReportsSnapshotCollisionWithoutRemovingExistingFile(): void {
+		if (!class_exists('ZipArchive')) { $this->skip('Extension zip nicht verfügbar'); }
+		$dest = $this->root . DIRECTORY_SEPARATOR . 'backup' . DIRECTORY_SEPARATOR;
+		mkdir($dest);
+		$db = $this->db(null, ['BACKUP' => ['DestinationPath' => $dest]]);
+		$now = time();
+		for ($i = 0; $i <= 5; $i++) file_put_contents($dest . date('YmdHis', $now + $i) . '_test.db', 'existing');
+		$failed = false;
+		try {
+			$db->backup();
+		} catch (RuntimeException $e) {
+			$failed = str_contains($e->getMessage(), 'Backup-Datenbank konnte nicht angelegt werden');
+		}
+		$this->assertTrue($failed, 'Kollision der Datenbankkopie muss eine Exception ausloesen');
+		foreach (glob($dest . '*.db') as $file) $this->assertSame('existing', file_get_contents($file));
+		$this->assertSame([], glob($dest . '*.zip'));
+	}
+
+	public function testBackupReportsDirectoryCreationFailure(): void {
+		$file = $this->root . DIRECTORY_SEPARATOR . 'not-a-directory';
+		file_put_contents($file, 'x');
+		$db = $this->db(null, ['BACKUP' => ['DestinationPath' => $file . DIRECTORY_SEPARATOR . 'backup' . DIRECTORY_SEPARATOR]]);
+		$failed = false;
+		try {
+			$db->backup();
+		} catch (RuntimeException $e) {
+			$failed = str_contains($e->getMessage(), 'Backup-Verzeichnis konnte nicht erstellt werden');
+		}
+		$this->assertTrue($failed, 'Verzeichnisfehler muss eine Exception ausloesen');
 	}
 
 	// ------------------------------------------------------------------ Bekannte Probleme (gewünschtes Verhalten)

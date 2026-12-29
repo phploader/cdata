@@ -1,4 +1,14 @@
 #2.18
++ restore() akzeptiert einen optionalen, auf 60000 ms begrenzten busy_timeout und stellt danach den vorherigen Verbindungswert wieder her.
+! restore() erwirbt vor Datenänderungen eine exklusive SQLite-Sperre und meldet Sperr- und Freigabefehler.
++ restore() stellt CData-Datensaetze aus einer SQLite-Sicherung transaktional wieder her und bereinigt den Cache.
++ backup() kann die Datenbankkopie vor dem Verpacken optional auf Integritaet pruefen.
++ backup() akzeptiert einen optionalen vollstaendigen ZIP-Zielpfad.
+! backup() entfernt bei Fehlern neu angelegte Dateien und ueberschreibt keine vorhandenen Backups.
+! backup() meldet Fehler beim SQLite-Backup und bei der ZIP-Erstellung mit einer Exception.
++ backup() gibt den absoluten Pfad des geschlossenen ZIP-Archivs zurueck.
++ Datenbankversion mit get_database_version() und set_database_version() ueber SQLite user_version lesen und setzen.
+! set_object setzt nach einem Abbruch die gesammelten Schreib-, Loesch- und Cache-Zwischenwerte sowie Rekursionstiefe und Pattern zurueck.
 ~ Optionale Sortierrichtungen ASC NULLS LAST und DESC NULLS LAST fuer fehlende Werte dokumentiert und getestet; 0 bleibt ein Zahlenwert.
 ~ TODO zur geplanten Umstellung des internen Hashings auf xxh3 inklusive PHP-Mindestversion 8.1 und Datenbankmigration dokumentiert.
 #2.17

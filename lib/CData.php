@@ -87,6 +87,23 @@ class CData
 			$this->SQL->close();
 		}
 	}
+
+	public function get_database_version(): int {
+		$version = $this->SQL->querySingle('PRAGMA user_version');
+		if (!is_int($version)) {
+			throw new \RuntimeException('Datenbankversion konnte nicht gelesen werden: ' . $this->SQL->lastErrorMsg());
+		}
+		return $version;
+	}
+
+	public function set_database_version(int $version): void {
+		if ($version < -2147483648 || $version > 2147483647) {
+			throw new \OutOfRangeException('Datenbankversion muss eine vorzeichenbehaftete 32-Bit-Zahl sein.');
+		}
+		if (!$this->SQL->exec('PRAGMA user_version = ' . $version)) {
+			throw new \RuntimeException('Datenbankversion konnte nicht gespeichert werden: ' . $this->SQL->lastErrorMsg());
+		}
+	}
 	
 	/**
 	 * Registriert zusätzliche Pattern-Definitionen.
@@ -198,38 +215,237 @@ class CData
 
 	/**
 	 * Diese Funktion erstellt ein Backup der Datenbank.
-	 * Optional kann ein Zielverzeichnis und ein Passwort für die Sicherung angegeben werden.
-	 * BackupDestinationPath und BackupPassword können beim Konstruktor übergeben werden.
+	 * Zielverzeichnis und Passwort koennen beim Konstruktor uebergeben werden.
+	 * Optional kann der vollstaendige ZIP-Zielpfad angegeben werden.
+	 * Die Integritaetspruefung der Datenbankkopie ist optional.
+	 * Gibt nach erfolgreicher Erstellung den absoluten Pfad des Archivs zurueck.
+	 * Bei einem Fehler wird eine RuntimeException ausgeloest.
 	 */
-	function backup() {
+	function backup(?string $archivePath = null, bool $checkIntegrity = false): string {
 		if($this->Param['DB']) {
-			#Erstelle Unter Verzeichnis
-			if(!is_dir($this->BackupDestinationPath)) {
-				mkdir($this->BackupDestinationPath,0755,true);
-			}
-
 			$datetime = date("YmdHis");
-			#Backup der DB
 			$path = pathinfo($this->Param['DB']['FILENAME']);
-			$backup = new \SQLite3("{$this->BackupDestinationPath}{$datetime}_{$path['basename']}");
-			$this->SQL->backup($backup);
-			#Todo: Um mehr Speicher zu sparren kann wp_data_cache-Tabelle geleert werden
-			$backup->exec("VACUUM");
-			$backup->close();
-
-			#Ziped
-			$zip = new \ZipArchive();
-			if( $zip->open("{$this->BackupDestinationPath}{$datetime}_{$path['basename']}.zip", \ZipArchive::CREATE) === true ) {
-				$zip->addFile("{$this->BackupDestinationPath}{$datetime}_{$path['basename']}","{$datetime}_{$path['basename']}");
-				if($this->BackupPassword) {
-					$zip->setEncryptionName("{$datetime}_{$path['basename']}", \ZipArchive::EM_AES_256, $this->BackupPassword);
+			$defaultSnapshotPath = "{$this->BackupDestinationPath}{$datetime}_{$path['basename']}";
+			$snapshotPath = $archivePath === null ? $defaultSnapshotPath : $archivePath . '.db';
+			$archivePath = $archivePath ?? $defaultSnapshotPath . '.zip';
+			$directory = dirname($archivePath);
+			if (!is_dir($directory) && !mkdir($directory,0755,true) && !is_dir($directory)) {
+				throw new \RuntimeException('Backup-Verzeichnis konnte nicht erstellt werden: ' . $directory);
+			}
+			$snapshotCreated = false;
+			$archiveCreated = false;
+			$zip = null;
+			try {
+				if (!class_exists(\ZipArchive::class)) {
+					throw new \RuntimeException('ZIP-Erweiterung fuer das Backup ist nicht verfuegbar.');
 				}
-				$zip->close();
+				$file = @fopen($snapshotPath, 'x');
+				if ($file === false) {
+					throw new \RuntimeException('Backup-Datenbank konnte nicht angelegt werden oder existiert bereits: ' . $snapshotPath);
+				}
+				$snapshotCreated = true;
+				fclose($file);
+				try {
+					$backup = new \SQLite3($snapshotPath);
+				} catch (\Exception $e) {
+					throw new \RuntimeException('Backup-Datenbank konnte nicht erstellt werden: ' . $e->getMessage(), 0, $e);
+				}
+				try {
+					if (!$this->SQL->backup($backup)) {
+						throw new \RuntimeException('Datenbank-Backup fehlgeschlagen: ' . $this->SQL->lastErrorMsg());
+					}
+					#Todo: Um mehr Speicher zu sparren kann wp_data_cache-Tabelle geleert werden
+					if (!$backup->exec("VACUUM")) {
+						throw new \RuntimeException('Backup-Datenbank konnte nicht optimiert werden: ' . $backup->lastErrorMsg());
+					}
+					if ($checkIntegrity) {
+						$result = $backup->querySingle('PRAGMA integrity_check');
+						if ($result !== 'ok') {
+							throw new \RuntimeException('Integritaetspruefung der Backup-Datenbank fehlgeschlagen: ' . ($result === false || $result === null ? $backup->lastErrorMsg() : $result));
+						}
+					}
+				} finally {
+					$backup->close();
+				}
 
-				#Lösche Sicherungskopie
-				unlink("{$this->BackupDestinationPath}{$datetime}_{$path['basename']}");
+				$file = @fopen($archivePath, 'x');
+				if ($file === false) {
+					throw new \RuntimeException('Backup-Archiv konnte nicht angelegt werden oder existiert bereits: ' . $archivePath);
+				}
+				$archiveCreated = true;
+				fclose($file);
+				$zip = new \ZipArchive();
+				$result = $zip->open($archivePath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+				if ($result !== true) {
+					throw new \RuntimeException('Backup-Archiv konnte nicht geoeffnet werden: ' . $result);
+				}
+				if (!$zip->addFile($snapshotPath,"{$datetime}_{$path['basename']}")) {
+					throw new \RuntimeException('Datenbank konnte dem Backup-Archiv nicht hinzugefuegt werden.');
+				}
+				if ($this->BackupPassword && !$zip->setEncryptionName("{$datetime}_{$path['basename']}", \ZipArchive::EM_AES_256, $this->BackupPassword)) {
+					throw new \RuntimeException('Backup-Archiv konnte nicht verschluesselt werden.');
+				}
+				if (!$zip->close()) {
+					throw new \RuntimeException('Backup-Archiv konnte nicht fertiggestellt werden.');
+				}
+				$zip = null;
+				$absolutePath = realpath($archivePath);
+				if ($absolutePath === false) {
+					throw new \RuntimeException('Pfad des Backup-Archivs konnte nicht ermittelt werden.');
+				}
+				if (!unlink($snapshotPath)) {
+					throw new \RuntimeException('Backup-Datenbankkopie konnte nicht entfernt werden: ' . $snapshotPath);
+				}
+				$snapshotCreated = false;
+				return $absolutePath;
+			} catch (\Throwable $e) {
+				$zip = null;
+				$failedCleanup = [];
+				if ($snapshotCreated && file_exists($snapshotPath) && !@unlink($snapshotPath)) $failedCleanup[] = $snapshotPath;
+				if ($archiveCreated && file_exists($archivePath) && !@unlink($archivePath)) $failedCleanup[] = $archivePath;
+				if ($failedCleanup) {
+					throw new \RuntimeException('Unvollstaendige Backup-Dateien konnten nicht entfernt werden: ' . implode(', ', $failedCleanup) . '; ' . $e->getMessage(), 0, $e);
+				}
+				throw $e;
 			}
 		}
+		throw new \RuntimeException('Keine Datenbank fuer das Backup vorhanden.');
+	}
+
+	/**
+	 * Stellt die CData-Datensaetze aus einer SQLite-Sicherung wieder her.
+	 * Der Aufrufer muss gleichzeitige Zugriffe waehrend Restore und
+	 * Cachebereinigung ausschliessen und die Kompatibilitaet selbst pruefen.
+	 */
+	public function restore(string $databasePath, ?int $busyTimeout = null): void {
+		$source = realpath($databasePath);
+		$target = realpath($this->Param['DB']['FILENAME']);
+		if ($source === false || !is_file($source) || $source === $target) {
+			throw new \RuntimeException('Ungueltige SQLite-Sicherung fuer die Wiederherstellung.');
+		}
+		if ($busyTimeout !== null && $busyTimeout < 0) {
+			throw new \InvalidArgumentException('Der busy_timeout darf nicht negativ sein.');
+		}
+
+		$attached = false;
+		$transaction = false;
+		$committed = false;
+		$failure = null;
+		$lockingMode = null;
+		$exclusiveTransaction = false;
+		$previousBusyTimeout = null;
+		set_error_handler(static function (int $severity, string $message, string $file, int $line): bool {
+			throw new \ErrorException($message, 0, $severity, $file, $line);
+		}, E_WARNING);
+		try {
+			if ($busyTimeout !== null) {
+				$previousBusyTimeout = $this->SQL->querySingle('PRAGMA busy_timeout');
+				if (!is_int($previousBusyTimeout) || !$this->SQL->busyTimeout(min($busyTimeout, 60000))) {
+					throw new \RuntimeException('busy_timeout konnte nicht gesetzt werden.');
+				}
+			}
+			$statement = $this->SQL->prepare('ATTACH DATABASE :path AS cdata_restore');
+			if ($statement === false || !$statement->bindValue(':path', $source, SQLITE3_TEXT)) {
+				throw new \RuntimeException('Sicherungsdatenbank konnte nicht vorbereitet werden.');
+			}
+			$result = $statement->execute();
+			if ($result === false) throw new \RuntimeException('Sicherungsdatenbank konnte nicht geoeffnet werden.');
+			$result->finalize();
+			$statement->close();
+			$attached = true;
+			$lockingMode = $this->SQL->querySingle('PRAGMA main.locking_mode');
+			try {
+				if (!in_array($lockingMode, ['normal', 'exclusive'], true)
+					|| $this->SQL->querySingle('PRAGMA main.locking_mode = EXCLUSIVE') !== 'exclusive') {
+					throw new \RuntimeException($this->SQL->lastErrorMsg());
+				}
+			} catch (\Throwable $e) {
+				throw new \RuntimeException('Exklusiver Datenbankmodus konnte nicht gesetzt werden: ' . $e->getMessage(), 0, $e);
+			}
+			try {
+				if (!$this->SQL->exec('BEGIN EXCLUSIVE')) {
+					throw new \RuntimeException($this->SQL->lastErrorMsg());
+				}
+			} catch (\Throwable $e) {
+				throw new \RuntimeException('Exklusive Datenbanksperre konnte nicht erworben werden: ' . $e->getMessage(), 0, $e);
+			}
+			$transaction = true;
+			$exclusiveTransaction = true;
+			$integrity = $this->SQL->querySingle('PRAGMA cdata_restore.integrity_check');
+			if ($integrity !== 'ok') throw new \RuntimeException('Integritaetspruefung der Sicherung fehlgeschlagen: ' . (string)$integrity);
+			$version = $this->SQL->querySingle('PRAGMA cdata_restore.user_version');
+			if (!is_int($version)) throw new \RuntimeException('Datenbankversion der Sicherung konnte nicht gelesen werden.');
+			foreach ([
+				'DELETE FROM main.wp_data_att',
+				'DELETE FROM main.wp_data',
+				'DELETE FROM main.wp_data_cache',
+				'INSERT INTO main.wp_data (id, type_id, parent_path_hash, parent_type_id, parent_data_id, utimestamp, itimestamp)
+				 SELECT id, type_id, parent_path_hash, parent_type_id, parent_data_id, utimestamp, itimestamp FROM cdata_restore.wp_data',
+				'INSERT INTO main.wp_data_att (id, type_id, parent_path_hash, attribute_id, value, sort, utimestamp, itimestamp)
+				 SELECT id, type_id, parent_path_hash, attribute_id, value, sort, utimestamp, itimestamp FROM cdata_restore.wp_data_att',
+			] as $sql) {
+				if (!$this->SQL->exec($sql)) throw new \RuntimeException('CData-Datensaetze konnten nicht wiederhergestellt werden.');
+			}
+			$this->repair();
+			if (!$this->SQL->exec('PRAGMA main.user_version = ' . $version) || !$this->SQL->exec('COMMIT')) {
+				throw new \RuntimeException('Wiederherstellungstransaktion konnte nicht abgeschlossen werden.');
+			}
+			$transaction = false;
+			$committed = true;
+			$this->CCache->flush(['Tag' => '%']);
+		} catch (\Throwable $e) {
+			if ($transaction) {
+				try {
+					if (!$this->SQL->exec('ROLLBACK')) throw new \RuntimeException('Rollback fehlgeschlagen.');
+					$transaction = false;
+				} catch (\Throwable $rollbackError) {
+					$failure = new \RuntimeException('Wiederherstellung fehlgeschlagen; Rollback konnte nicht abgeschlossen werden: '
+						. $rollbackError->getMessage() . '; urspruenglicher Fehler: ' . $e->getMessage(), 0, $e);
+				}
+			}
+			if ($failure === null) {
+				$failure = new \RuntimeException(($committed
+					? 'Datenbank wurde wiederhergestellt, aber der Cache konnte nicht geleert werden: '
+					: 'Datenbank konnte nicht wiederhergestellt werden: ') . $e->getMessage(), 0, $e);
+			}
+		} finally {
+			try {
+				if ($attached && !$this->SQL->exec('DETACH DATABASE cdata_restore')) {
+					throw new \RuntimeException('Sicherungsdatenbank konnte nicht geschlossen werden.');
+				}
+			} catch (\Throwable $e) {
+				$failure = new \RuntimeException(($committed ? 'Datenbank wurde wiederhergestellt; ' : '')
+					. 'Sicherungsdatenbank konnte nicht geschlossen werden: ' . $e->getMessage()
+					. ($failure !== null ? '; vorheriger Fehler: ' . $failure->getMessage() : ''), 0, $failure ?? $e);
+			}
+			try {
+				if ($lockingMode === 'normal') {
+					if ($this->SQL->querySingle('PRAGMA main.locking_mode = NORMAL') !== 'normal') {
+						throw new \RuntimeException('Vorheriger Sperrmodus konnte nicht wiederhergestellt werden.');
+					}
+					// SQLite gibt die exklusive Sperre erst beim naechsten Datenbankzugriff frei.
+					if ($exclusiveTransaction && $this->SQL->querySingle('SELECT count(*) FROM main.sqlite_master') === false) {
+						throw new \RuntimeException('Exklusive Datenbanksperre konnte nicht freigegeben werden.');
+					}
+				}
+			} catch (\Throwable $e) {
+				$failure = new \RuntimeException(($committed ? 'Datenbank wurde wiederhergestellt; ' : '')
+					. 'Datenbanksperre konnte nicht freigegeben werden: ' . $e->getMessage()
+					. ($failure !== null ? '; vorheriger Fehler: ' . $failure->getMessage() : ''), 0, $failure ?? $e);
+			}
+			try {
+				if (is_int($previousBusyTimeout) && !$this->SQL->busyTimeout($previousBusyTimeout)) {
+					throw new \RuntimeException('Vorheriger busy_timeout konnte nicht wiederhergestellt werden.');
+				}
+			} catch (\Throwable $e) {
+				$failure = new \RuntimeException(($committed ? 'Datenbank wurde wiederhergestellt; ' : '')
+					. 'busy_timeout konnte nicht wiederhergestellt werden: ' . $e->getMessage()
+					. ($failure !== null ? '; vorheriger Fehler: ' . $failure->getMessage() : ''), 0, $failure ?? $e);
+			} finally {
+				restore_error_handler();
+			}
+		}
+		if ($failure !== null) throw $failure;
 	}
 
 
@@ -258,6 +474,8 @@ class CData
 		static $_RefrechCache = [];
 		
 		$savePatern = $this->PATTERN;
+		$stLevel++;
+		try {
 		$eParentType = \SQLite3::escapeString((string)$Parent_Type); #IDs kommen oft aus Formularen: vor dem Einsetzen ins SQL escapen
 		$eParentId = \SQLite3::escapeString((string)$Parent_Id);
 		foreach ((array) $D AS $kType => $Type) { ##[PlATFORM]
@@ -283,13 +501,11 @@ class CData
 									$d[$kATT]['D'] = &$ATT['D'];
 									##$d[$kATT]['D'][$kSubATT][$kType] = $kSup; 
 									
-									$stLevel++;
-									$this->PATTERN = $savePatern[$kType]['D']??=[];
+									$this->PATTERN = $savePatern[$kType]['D']??[];
 									
 									$this->set_object($d,$Child_Hash,$kType,$kSup);
 									#$this->set_object($d,$Parent_Hash,$kType,$kSup);
 									$this->PATTERN = $savePatern; #Setze Pattern auf Ursprung zurück
-									$stLevel--;
 								}
 								elseif(($this->PATTERN[$kType][$kATT]??false) && !is_array($ATT)) {
 									if (in_array($this->PATTERN[$kType][$kATT]['Type'] ?? null, ['checkbox', 'bool'], true) && !in_array($ATT, [null, '', '__DELETE__'], true)) $ATT = (int)in_array($ATT, [1, '1', true], true);
@@ -317,7 +533,7 @@ class CData
 			
 		}
 		
-		if($stLevel == 0) {
+		if($stLevel == 1) {
 			#1. Speichere in der DB
 			#echo $IU_DATA;echo "<br>";
 			#echo $IU_DATA_ATT;
@@ -350,8 +566,13 @@ class CData
 			}
 			#3. invalidiere Cache
 			$this->_set_cache($_RefrechCache);
-			# 🔥 HIER: statische Variablen zurücksetzen 
-			$IU_DATA = ''; $cD_DATA = []; $IU_DATA_ATT = ''; $D_DATA_ATT = ''; $_RefrechCache = [];
+		}
+		} finally {
+			$this->PATTERN = $savePatern;
+			$stLevel--;
+			if ($stLevel == 0) {
+				$IU_DATA = ''; $cD_DATA = []; $IU_DATA_ATT = ''; $D_DATA_ATT = ''; $_RefrechCache = [];
+			}
 		}
 	}
 	

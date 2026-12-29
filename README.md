@@ -12,6 +12,82 @@ To put this philosophy into practice, I developed a PHP class that allows you to
 ## Beschreibung
 Die Klasse Cdata wurde entwickelt, um den Umgang mit Daten und deren Speicherung unabhängig von der Datenbank zu ermöglichen. Sie sorgt dafür, dass der Code klar von der Datenbank abgegrenzt ist und vermeidet die Notwendigkeit, datenbankspezifische Befehle im Code zu verwenden.
 
+## Datenbankversion
+
+```php
+$version = $CData->get_database_version();
+$CData->set_database_version(2);
+```
+
+Die Methoden lesen und setzen SQLite `PRAGMA user_version` der jeweiligen
+Datenbank. Eine neue Datenbank hat den Wert `0`; CData aendert den Wert nicht
+automatisch. Erlaubt sind vorzeichenbehaftete 32-Bit-Ganzzahlen. Ausserhalb
+dieses Bereichs wird eine `OutOfRangeException` ausgeloest, bei SQLite-Lese-
+oder Schreibfehlern eine `RuntimeException`. Ein bereits anderweitig genutzter
+`user_version`-Wert wird beim Setzen ueberschrieben.
+
+## Backup
+
+`$CData->backup()` gibt nach erfolgreicher Erstellung des ZIP-Archivs dessen
+absoluten Pfad zurueck. Optional kann ein vollstaendiger ZIP-Zielpfad
+uebergeben werden: `$CData->backup('/sicherung/mein-backup.zip')`. Ohne
+Parameter gelten weiterhin Zielverzeichnis und Dateiname nach bisherigem
+Schema. Mit `$CData->backup('/sicherung/mein-backup.zip', true)` wird
+die Datenbankkopie vor dem Verpacken mit SQLite `PRAGMA integrity_check`
+geprueft. Fuer das Standardziel wird `backup(null, true)` verwendet. Die
+Pruefung ist standardmaessig ausgeschaltet und kann bei grossen
+Datenbanken Zeit benoetigen. Sie prueft keine fachliche Kompatibilitaet.
+Fehler bei Verzeichnis, SQLite-Backup, Optimierung, Integritaetspruefung,
+ZIP-Erstellung oder Pfadermittlung loesen eine `RuntimeException` aus.
+Bei Fehlern werden nur die beim aktuellen Versuch neu angelegten Dateien
+entfernt. Existiert ein benoetigter Dateiname bereits, wird das Backup mit
+einer Exception abgebrochen, ohne vorhandene Dateien zu ueberschreiben.
+Wenn die Bereinigung fehlschlaegt, nennt die Exception die betroffenen Pfade.
+
+## Wiederherstellung
+
+`$CData->restore($sqliteDatei)` uebernimmt die CData-Datensaetze aus einer
+entpackten SQLite-Sicherung in die bestehende Datenbank. Die Quelle muss eine
+andere Datei sein; ZIP-Dateien werden nicht direkt entpackt. Die Funktion
+prueft die SQLite-Integritaet, ersetzt `wp_data` und `wp_data_att` innerhalb
+einer Transaktion, baut `wp_data_cache` neu auf und uebernimmt `user_version`.
+Andere Tabellen und die SQLite-Tabellenstruktur der Zieldatenbank bleiben
+unveraendert. Fehler vor dem Abschluss der Transaktion loesen eine Exception
+aus und fuehren zum Rollback; ein fehlgeschlagenes Rollback wird gemeldet.
+
+Fuer die Zieldatenbank setzt `restore()` `locking_mode=EXCLUSIVE` und
+erwirbt vor den Datenaenderungen eine exklusive Transaktion. Ist der
+Sperrmodus oder die Sperre nicht erhaeltlich, wird eine Exception gemeldet
+und die Wiederherstellung nicht begonnen. SQLite verwendet dabei den fuer
+die Verbindung eingestellten `busy_timeout` (standardmaessig 5000 ms).
+Optional setzt beispielsweise `$CData->restore($sqliteDatei, 30000)` den
+Timeout fuer diesen Aufruf auf 30000 ms. Der Wert wird auf hoechstens
+60000 ms begrenzt; `0` bedeutet kein Warten, negative Werte loesen eine
+`InvalidArgumentException` aus. Nach dem Aufruf wird der vorherige
+Verbindungswert auch bei Fehlern wiederhergestellt; Fehler dabei werden
+gemeldet. Der Timeout gilt fuer die CData-Datenbankverbindung, nicht fuer
+die separate Cache-Verbindung. SQLite wartet nur, soweit der jeweilige
+Sperrkonflikt es erlaubt; der Timeout ist keine Gesamtzeitbegrenzung des
+Restore-Aufrufs. Es werden keine zusaetzlichen Wiederholungen ausgefuehrt.
+Die Sperre bleibt bis nach der Cachebereinigung bestehen. War zuvor der
+normale Sperrmodus eingestellt, stellt die Methode diesen auch bei Fehlern
+wieder her und gibt die Sperre frei; eine fehlgeschlagene Freigabe wird
+gemeldet. Ein zuvor eingestellter exklusiver Modus bleibt erhalten.
+
+Nach dem Commit wird der separate CData-L2-Cache mit `CCache::flush()`
+geleert. Schlaegt das fehl, wird eine Exception gemeldet, die ausdruecklich
+auf die bereits wiederhergestellte Datenbank hinweist. Ein solcher Fehler
+setzt die Datenbank nicht zurueck; vor weiteren Zugriffen muss der Cache
+zuverlaessig bereinigt werden.
+
+Der Aufrufer muss vor dem Aufruf das Archiv und die fachliche Kompatibilitaet
+pruefen sowie bis nach der Cachebereinigung gleichzeitige Zugriffe und
+Schreibvorgaenge ausschliessen. Die SQLite-Sperre der Zieldatenbank erfasst
+den separaten Cache nicht und verhindert keine laufenden Requests, die nach
+der Freigabe mit alten Daten weiterschreiben. Die Methode fuehrt keine Migrationen aus,
+prueft keine Modulversionen und erstellt keine vorherige Sicherung. Ein
+SQLite-Integritaetstest beweist keine fachliche Kompatibilitaet.
+
 ## Pattern Beispiel: 
 ```
 $D['PATTERN']['PLATFORM']['D']['MANUFACTURER'] = [
